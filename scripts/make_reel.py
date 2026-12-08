@@ -1,8 +1,8 @@
-"""Render a theCollapsedWave Reel (1080x1920, 30fps, ~7-11 s) with a spoken voiceover.
+"""Render a theCollapsedWave Reel (1080x1920, 30fps, ~9-13 s) with a spoken voiceover.
 
 usage:
   make_reel.py "quote" "Source A|Source B" out.mp4 --mood MOOD --share "Send this to ..."
-      [--style S] [--voice V] [--speed X] [--no-voice] [--seed N] [--avoid name,name]
+      [--style S] [--voice V] [--speed X] [--pitch P] [--no-voice] [--seed N] [--avoid a,b]
       [--bg NAME] [--music NAME] [--frames t1,t2,...]   (hook, cover, end, or seconds)
 
 Prints one JSON line with what was chosen: duration, cover_ms (frame to use as the
@@ -12,10 +12,13 @@ Voiceover: the quote is read aloud by Kokoro, a natural neural voice that runs l
 (no account, no cost). Model files are looked for in --tts-dir (default /home/claude/tts):
   kokoro-v1.0.onnx and voices-v1.0.bin from
   https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0
-Each sentence is spoken with a short breath between sentences; the music is ducked under
-the voice, and the final mix is loudness-normalised to about -14 LUFS for social apps.
-Default voice: af_heart (warm, soft female). Other good ones: bf_emma (gentle British
-female), am_michael (calm male), bm_george (deep British male).
+The reading is slow and unhurried (--speed 0.8, about 2 words/s): a pause at every comma
+and a breath between sentences. --pitch 0.94 lowers the voice about one semitone for more
+depth (needs ffmpeg's rubberband filter; skipped if missing). The music is ducked under the
+voice and the mix is loudness-normalised to about -14 LUFS for social apps.
+Default voice: am_michael (calm male). Others: am_onyx (deeper male), bm_george and
+bm_lewis (deep British male), af_heart (warm female). Blend two with a plus sign, e.g.
+--voice am_michael+am_onyx.
 
 Look: fonts, gold quote mark and watermark are the brand and stay fixed. The MOOD picks a
 palette and fitting tracks; background, palette and track are picked at random (seeded by
@@ -33,7 +36,7 @@ Timeline: the hook (the first sentence if it is 10 words or less, else the first
 is bright from frame 0 and the voice starts at
 0.3 s; after the last word the credits fade in (cover frame) with the share line under
 them; in the last 0.6 s everything eases back to the opening frame so replays loop.
-Length = voice + ~2.3 s (clamped 6-12 s), so keep quotes to about 12-22 words.
+Length = voice + ~2.3 s (clamped 6-15 s), so keep quotes to about 12-20 words.
 
 Music: six generated meditative tracks with a soft binaural beat (best on headphones):
   theta_432, solfeggio_528, singing_bowls, ocean_om, crystal_pentatonic, deep_delta
@@ -105,7 +108,7 @@ MOODS = {
 }
 BACKGROUNDS = ("plasma", "aurora", "ripples", "orbs", "nebula", "sunburst", "hills", "mesh")
 STYLES = ("words", "lines", "phrases", "glow")
-VOICES = ("af_heart", "bf_emma", "af_bella", "am_michael", "bm_george", "am_fenrir")
+VOICES = ("am_michael", "am_onyx", "bm_george", "bm_lewis", "am_michael+am_onyx", "af_heart")
 
 # low-res sampling grid: U across (0..1), V down (0..ASPECT), both in widths
 _U, _V = np.meshgrid((np.arange(LW) + 0.5) / LW, (np.arange(LH) + 0.5) / LW)
@@ -473,21 +476,47 @@ def _word_weights(words):
         core = sum(c.isalnum() for c in w)
         wt = 1.6 + core * 0.55          # a base cost per word plus its length
         if w[-1:] in ",;:—–":
-            wt += 2.2                   # a small pause after a comma
+            wt += 5.0                   # the pause after a comma
         out.append(wt)
     return out
 
 
-def synth_voice(quote, voice, speed, tts_dir, sr_out=44100):
-    """Speak the quote sentence by sentence. Returns (mono float32 at sr_out, word start times
-    relative to the voice start, total voice length in s)."""
+def _deepen(v, sr, pitch):
+    """Lower the pitch a little (tempo unchanged) for a deeper, fuller voice. Uses ffmpeg's
+    rubberband filter; if it is missing, the voice is returned unchanged."""
+    if not pitch or abs(pitch - 1) < 1e-3:
+        return v
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        i, o = f"{d}/in.wav", f"{d}/out.raw"
+        with wave.open(i, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes((np.clip(v, -1, 1) * 32767).astype(np.int16).tobytes())
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", i, "-af", f"rubberband=pitch={pitch}",
+                            "-f", "f32le", "-ac", "1", "-ar", str(sr), o])
+        if r.returncode != 0 or not os.path.exists(o):
+            return v
+        out = np.fromfile(o, np.float32)
+    return out if len(out) else v
+
+
+def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, sr_out=44100):
+    """Speak the quote slowly, sentence by sentence, with a pause at each comma and a longer
+    breath between sentences. Returns (mono float32 at sr_out, word start times relative to
+    the voice start, total voice length in s). voice may blend styles: "am_michael+am_onyx"."""
     from kokoro_onnx import Kokoro
     k = Kokoro(f"{tts_dir}/kokoro-v1.0.onnx", f"{tts_dir}/voices-v1.0.bin")
-    lang = "en-gb" if voice.startswith("b") else "en-us"
+    names = [x.strip() for x in voice.split("+") if x.strip()]
+    style = names[0] if len(names) == 1 else np.mean([k.get_voice_style(n) for n in names], axis=0)
+    lang = "en-gb" if names[0].startswith("b") else "en-us"
+    sents = _sentences(quote.replace("’", "'"))
     parts, times, t = [], [], 0.0
-    gap = 0.42                          # a breath between sentences
-    for i, sent in enumerate(_sentences(quote.replace("’", "'"))):
-        audio, sr = k.create(" ".join(sent), voice=voice, speed=speed, lang=lang)
+    gap = 0.9                           # a slow breath between sentences
+    for i, sent in enumerate(sents):
+        audio, sr = k.create(" ".join(sent), voice=style, speed=speed, lang=lang,
+                             clause_pause=0.45)
         audio = _trim(np.asarray(audio, np.float32), sr)
         dur = len(audio) / sr
         wts = _word_weights(sent)
@@ -498,15 +527,16 @@ def synth_voice(quote, voice, speed, tts_dir, sr_out=44100):
             acc += wt
         parts.append(audio)
         t += dur
-        if i < len(_sentences(quote)) - 1:
+        if i < len(sents) - 1:
             parts.append(np.zeros(int(gap * sr), np.float32))
             t += gap
     v = np.concatenate(parts)
     # resample 24k -> 44.1k (linear is fine for speech at this rate)
     n_out = int(len(v) * sr_out / sr)
     v = np.interp(np.arange(n_out) * sr / sr_out, np.arange(len(v)), v).astype(np.float32)
+    v = _deepen(v, sr_out, pitch)
     # gentle high-pass (remove rumble) and a touch of room so it sounds close, not dry
-    v = v - np.convolve(v, np.ones(64) / 64, mode="same")
+    v = v - np.convolve(v, np.ones(48) / 48, mode="same")
     ir_n = int(0.5 * sr_out)
     rng = np.random.default_rng(7)
     ir = rng.normal(0, 1, ir_n) * np.exp(-np.arange(ir_n) / (0.12 * sr_out))
@@ -774,13 +804,13 @@ def make_audio(path, music, T, rnd, voice=None, sr=44100):
         w.writeframes((stereo * 32767).astype(np.int16).tobytes())
 
 
-def cached_voice(quote, voice, speed, tts_dir):
-    key = hashlib.sha256(f"{quote}|{voice}|{speed}".encode()).hexdigest()[:16]
+def cached_voice(quote, voice, speed, tts_dir, pitch):
+    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|v3".encode()).hexdigest()[:16]
     npz = f"/tmp/reel_voice_{key}.npz"
     if os.path.exists(npz):
         z = np.load(npz)
         return z["v"], list(z["times"]), float(z["dur"])
-    v, times, dur = synth_voice(quote, voice, speed, tts_dir)
+    v, times, dur = synth_voice(quote, voice, speed, tts_dir, pitch)
     np.savez(npz, v=v, times=np.array(times), dur=dur)
     return v, times, dur
 
@@ -794,8 +824,9 @@ def main():
     ap.add_argument("--mood", required=True, choices=sorted(MOODS))
     ap.add_argument("--share", required=True)
     ap.add_argument("--style", default="words", choices=STYLES)
-    ap.add_argument("--voice", default="af_heart")
-    ap.add_argument("--speed", type=float, default=0.88)
+    ap.add_argument("--voice", default="am_michael")
+    ap.add_argument("--speed", type=float, default=0.8)
+    ap.add_argument("--pitch", type=float, default=0.94)
     ap.add_argument("--no-voice", action="store_true")
     ap.add_argument("--tts-dir", default=TTS_DIR)
     ap.add_argument("--seed", type=int)
@@ -817,8 +848,8 @@ def main():
     if a.no_voice:
         voice, (times, vdur) = None, fallback_times(quote)
     else:
-        voice, times, vdur = cached_voice(quote, a.voice, a.speed, a.tts_dir)
-    D = min(12.0, max(6.0, math.ceil((LEAD + vdur + TAIL) * FPS) / FPS))
+        voice, times, vdur = cached_voice(quote, a.voice, a.speed, a.tts_dir, a.pitch)
+    D = min(15.0, max(6.0, math.ceil((LEAD + vdur + TAIL) * FPS) / FPS))
     T = timeline(D, LEAD + vdur)
 
     words, cred, mark, wm, cta, box = layout_text(a.quote, a.sources.split("|"), a.share)
