@@ -16,9 +16,10 @@ The reading is slow and unhurried (--speed 0.8, about 2 words/s): a pause at eve
 and a breath between sentences. --pitch 0.94 lowers the voice about one semitone for more
 depth (needs ffmpeg's rubberband filter; skipped if missing). The music is ducked under the
 voice and the mix is loudness-normalised to about -14 LUFS for social apps.
-Default voice: am_michael (calm male). Others: am_onyx (deeper male), bm_george and
-bm_lewis (deep British male), af_heart (warm female). Blend two with a plus sign, e.g.
---voice am_michael+am_onyx.
+Default voice: am_michael+am_onyx (a blend: calm and deep male). Others: am_michael,
+am_onyx (deeper), bm_george and bm_lewis (deep British), af_heart (warm female). Blend
+any two with a plus sign, e.g.
+--voice bm_george+bm_lewis.
 
 Look: fonts, gold quote mark and watermark are the brand and stay fixed. The MOOD picks a
 palette and fitting tracks; background, palette and track are picked at random (seeded by
@@ -824,7 +825,7 @@ def main():
     ap.add_argument("--mood", required=True, choices=sorted(MOODS))
     ap.add_argument("--share", required=True)
     ap.add_argument("--style", default="words", choices=STYLES)
-    ap.add_argument("--voice", default="am_michael")
+    ap.add_argument("--voice", default="am_michael+am_onyx")
     ap.add_argument("--speed", type=float, default=0.8)
     ap.add_argument("--pitch", type=float, default=0.94)
     ap.add_argument("--no-voice", action="store_true")
