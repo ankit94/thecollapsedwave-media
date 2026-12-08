@@ -1,41 +1,42 @@
-"""Render a theCollapsedWave Reel (1080x1920, 30fps, 12-16 s) with meditative audio.
+"""Render a theCollapsedWave Reel (1080x1920, 30fps, ~7-11 s) with a spoken voiceover.
 
 usage:
   make_reel.py "quote" "Source A|Source B" out.mp4 --mood MOOD --share "Send this to ..."
-      [--style S] [--duration SEC] [--seed N] [--avoid name,name] [--bg NAME] [--music NAME]
-      [--frames t1,t2,...]      times in seconds, or the words hook, cover, cta
+      [--style S] [--voice V] [--speed X] [--no-voice] [--seed N] [--avoid name,name]
+      [--bg NAME] [--music NAME] [--frames t1,t2,...]   (hook, cover, end, or seconds)
 
 Prints one JSON line with what was chosen: duration, cover_ms (frame to use as the
-thumbnail), background, palette, music, scrim strength and the measured text contrast.
+thumbnail), background, palette, music, voice, voice_sec, scrim strength and contrast.
 
-Look: the fonts, gold quote mark and watermark stay the same every day (brand). The
-background, colours and music change: the MOOD picks a colour palette and a set of
-fitting tracks; the background style and the exact palette/track are picked at random
-(seeded by the quote, so the preview and the final render match). A soft dark scrim is
-tuned automatically behind the text so it always reaches at least 4.5:1 contrast.
+Voiceover: the quote is read aloud by Kokoro, a natural neural voice that runs locally
+(no account, no cost). Model files are looked for in --tts-dir (default /home/claude/tts):
+  kokoro-v1.0.onnx and voices-v1.0.bin from
+  https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0
+Each sentence is spoken with a short breath between sentences; the music is ducked under
+the voice, and the final mix is loudness-normalised to about -14 LUFS for social apps.
+Default voice: af_heart (warm, soft female). Other good ones: bf_emma (gentle British
+female), am_michael (calm male), bm_george (deep British male).
 
---mood     calm | hopeful | reflective | bold | tender | playful | grounding
---style    how the quote is revealed:
-             words    word by word, steady rhythm (default)
-             lines    one full line at a time, with longer holds
-             phrases  phrase by phrase, pausing at commas and full stops
-             glow     whole quote appears faint, then each word brightens in turn
---share    the closing "pass it on" line shown on the final slide
---duration 12-16 s; by default it is set from the quote's length
---avoid    background or music names not to pick (e.g. yesterday's)
+Look: fonts, gold quote mark and watermark are the brand and stay fixed. The MOOD picks a
+palette and fitting tracks; background, palette and track are picked at random (seeded by
+the quote, so preview and render match). A dark scrim keeps text at >= 4.5:1 contrast.
 
-Timeline: the first line of the quote (the hook) is on screen from frame 0; the rest is
-revealed; the credits fade in (this is the cover frame); then a final slide shows the
-share line; in the last second it eases back to the opening frame so replays loop.
+--mood   calm | hopeful | reflective | bold | tender | playful | grounding
+--style  how the words follow the voice (all are synced to the speech):
+           glow     whole quote faint from frame 0, each word brightens as it is spoken
+           words    each word appears as it is spoken
+           lines    each line appears when the voice reaches it
+           phrases  each phrase appears when the voice reaches it
+--share  short "pass it on" line shown under the credits at the end (no separate slide)
 
-Music: six generated meditative tracks, each with a soft binaural beat (a slightly
-different tone in each ear; it is heard best on headphones):
-  theta_432           warm drone tuned to A=432, 6 Hz beat
-  solfeggio_528       airy pad around 528 Hz, 10 Hz beat
-  singing_bowls       struck singing bowls over a low drone, 4 Hz beat
-  ocean_om            136.1 Hz "om" drone with slow ocean-like breaths, 7.83 Hz beat
-  crystal_pentatonic  sparse crystal chimes over a soft pad, 8 Hz beat
-  deep_delta          deep 111 Hz drone with a faint shimmer, 3 Hz beat
+Timeline: the hook (the first sentence if it is 10 words or less, else the first line)
+is bright from frame 0 and the voice starts at
+0.3 s; after the last word the credits fade in (cover frame) with the share line under
+them; in the last 0.6 s everything eases back to the opening frame so replays loop.
+Length = voice + ~2.3 s (clamped 6-12 s), so keep quotes to about 12-22 words.
+
+Music: six generated meditative tracks with a soft binaural beat (best on headphones):
+  theta_432, solfeggio_528, singing_bowls, ocean_om, crystal_pentatonic, deep_delta
 """
 import argparse
 import hashlib
@@ -63,7 +64,9 @@ MUTED = (200, 190, 172)
 GOLD = (222, 188, 124)
 TAU = 2 * math.pi
 WORD_FADE = 0.7
-SLIDE = 3.2  # length of the closing share slide (s)
+LEAD = 0.3  # voice starts here (s)
+TAIL = 2.3  # after the last word: credits + share line, then loop back (s)
+TTS_DIR = "/home/claude/tts"
 
 MOODS = {
     "calm": dict(
@@ -102,6 +105,7 @@ MOODS = {
 }
 BACKGROUNDS = ("plasma", "aurora", "ripples", "orbs", "nebula", "sunburst", "hills", "mesh")
 STYLES = ("words", "lines", "phrases", "glow")
+VOICES = ("af_heart", "bf_emma", "af_bella", "am_michael", "bm_george", "am_fenrir")
 
 # low-res sampling grid: U across (0..1), V down (0..ASPECT), both in widths
 _U, _V = np.meshgrid((np.arange(LW) + 0.5) / LW, (np.arange(LH) + 0.5) / LW)
@@ -355,19 +359,27 @@ def spaced(d, cx, y, text, f, fill, tr=5):
 
 
 def layout_text(quote, sources, share):
-    """Word tiles for the quote, plus credits, quote mark, watermark and share-slide layers."""
+    """Word tiles for the quote, plus credits, quote mark, watermark and share-line layers."""
     quote = quote.replace("'", "’")
     share = share.replace("'", "’")
     tmp = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     max_w = W - 2 * 130
-    for size in range(76, 44, -2):
+    sents = [" ".join(x) for x in _sentences(quote)]
+    for size in range(86, 44, -2):  # each sentence starts on its own line when it fits
         qf = font(SERIF_IT, size, 500)
-        lines = wrap_balanced(quote, qf, max_w, tmp)
         lh = int(size * 1.42)
-        if lh * len(lines) <= 760:
+        lines, sid = [], []
+        for k, sent in enumerate(sents):
+            for ln in wrap_balanced(sent, qf, max_w, tmp):
+                lines.append(ln)
+                sid.append(k)
+        if lh * len(lines) <= 800 and len(lines) <= 7:
             break
+    else:
+        lines = wrap_balanced(quote, qf, max_w, tmp)
+        sid = [0] * len(lines)
     block_h = lh * len(lines)
-    top = (H - block_h) / 2 - 80
+    top = (H - block_h) / 2 - 150
     space = tmp.textlength(" ", font=qf)
     words = []
     for i, line in enumerate(lines):
@@ -381,7 +393,8 @@ def layout_text(quote, sources, share):
             glow = tile.filter(ImageFilter.GaussianBlur(14))
             glow.putalpha(glow.getchannel("A").point(lambda a: a * 0.25))
             tile = shadowed(Image.alpha_composite(glow, tile), blur=8, alpha=0.75)
-            words.append(dict(tile=tile, x=int(x - pad), y=int(y - pad), line=i, text=w))
+            words.append(dict(tile=tile, x=int(x - pad), y=int(y - pad), line=i, sent=sid[i],
+                              text=w))
             x += wd + space
 
     # credits
@@ -405,27 +418,22 @@ def layout_text(quote, sources, share):
     ImageDraw.Draw(wm).text((W / 2, H - 170), "theCollapsedWave", font=font(SERIF_IT, 40, 500),
                             fill=(*MUTED, 200), anchor="ms")
 
-    # closing share slide: paper-plane icon, small label, the share line
+    # share line under the credits: small gold label + the line (no separate slide)
     cta = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     sd = ImageDraw.Draw(cta)
-    for size in range(66, 42, -2):
+    for size in range(46, 32, -2):
         sf = font(SERIF_IT, size, 500)
-        slines = wrap_balanced(share, sf, W - 2 * 150, sd)
-        if len(slines) <= 4:
+        slines = wrap_balanced(share, sf, W - 2 * 170, sd)
+        if len(slines) <= 2:
             break
-    slh = int(size * 1.4)
-    center = top + block_h / 2
-    stop = center - slh * len(slines) / 2 + 40
-    px, py = W / 2, stop - 175
-    plane = [(px - 40, py + 6), (px + 40, py - 26), (px + 6, py + 28), (px - 6, py + 10)]
-    sd.line(plane + [plane[0]], fill=(*GOLD, 255), width=3, joint="curve")
-    sd.line([(px + 40, py - 26), (px - 6, py + 10)], fill=(*GOLD, 255), width=3)
-    spaced(sd, W / 2, stop - 95, "PASS IT ON", font(SANS, 26), (*GOLD, 255), tr=7)
+    slh = int(size * 1.35)
+    stop = cred_bottom + 50
+    spaced(sd, W / 2, stop, "PASS IT ON", font(SANS, 22), (*GOLD, 255), tr=7)
     for i, line in enumerate(slines):
-        sd.text((W / 2, stop + i * slh), " ".join(line), font=sf, fill=(*INK, 255), anchor="ma")
-    cta_box = (stop - 220, stop + slh * len(slines) + 30)
+        sd.text((W / 2, stop + 44 + i * slh), " ".join(line), font=sf, fill=(*INK, 255), anchor="ma")
+    cta_bottom = stop + 44 + slh * len(slines) + 20
 
-    box = (min(top - 170, cta_box[0]), max(cred_bottom, cta_box[1]))  # area the scrim covers
+    box = (top - 170, cta_bottom)  # area the scrim covers
     return words, shadowed(cred), shadowed(mark), shadowed(wm, alpha=0.6), shadowed(cta), box
 
 
@@ -437,64 +445,127 @@ def with_alpha(layer, a):
     return l
 
 
+# ---------- voice ----------
+def _sentences(text):
+    """Split into sentences, keeping the words of each (so word i maps to its sentence)."""
+    out, cur = [], []
+    for w in text.split():
+        cur.append(w)
+        if w.rstrip("’”\"')")[-1:] in ".?!":
+            out.append(cur)
+            cur = []
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _trim(x, sr, thr=0.012):
+    idx = np.where(np.abs(x) > thr)[0]
+    if not len(idx):
+        return x
+    a, b = max(0, idx[0] - int(0.02 * sr)), min(len(x), idx[-1] + int(0.06 * sr))
+    return x[a:b]
+
+
+def _word_weights(words):
+    out = []
+    for w in words:
+        core = sum(c.isalnum() for c in w)
+        wt = 1.6 + core * 0.55          # a base cost per word plus its length
+        if w[-1:] in ",;:—–":
+            wt += 2.2                   # a small pause after a comma
+        out.append(wt)
+    return out
+
+
+def synth_voice(quote, voice, speed, tts_dir, sr_out=44100):
+    """Speak the quote sentence by sentence. Returns (mono float32 at sr_out, word start times
+    relative to the voice start, total voice length in s)."""
+    from kokoro_onnx import Kokoro
+    k = Kokoro(f"{tts_dir}/kokoro-v1.0.onnx", f"{tts_dir}/voices-v1.0.bin")
+    lang = "en-gb" if voice.startswith("b") else "en-us"
+    parts, times, t = [], [], 0.0
+    gap = 0.42                          # a breath between sentences
+    for i, sent in enumerate(_sentences(quote.replace("’", "'"))):
+        audio, sr = k.create(" ".join(sent), voice=voice, speed=speed, lang=lang)
+        audio = _trim(np.asarray(audio, np.float32), sr)
+        dur = len(audio) / sr
+        wts = _word_weights(sent)
+        tot = sum(wts)
+        acc = 0.0
+        for wt in wts:                   # spread the words over the sentence by weight
+            times.append(t + 0.04 + (dur - 0.1) * acc / tot)
+            acc += wt
+        parts.append(audio)
+        t += dur
+        if i < len(_sentences(quote)) - 1:
+            parts.append(np.zeros(int(gap * sr), np.float32))
+            t += gap
+    v = np.concatenate(parts)
+    # resample 24k -> 44.1k (linear is fine for speech at this rate)
+    n_out = int(len(v) * sr_out / sr)
+    v = np.interp(np.arange(n_out) * sr / sr_out, np.arange(len(v)), v).astype(np.float32)
+    # gentle high-pass (remove rumble) and a touch of room so it sounds close, not dry
+    v = v - np.convolve(v, np.ones(64) / 64, mode="same")
+    ir_n = int(0.5 * sr_out)
+    rng = np.random.default_rng(7)
+    ir = rng.normal(0, 1, ir_n) * np.exp(-np.arange(ir_n) / (0.12 * sr_out))
+    ir /= np.sqrt(np.sum(ir ** 2))
+    wet = np.convolve(v, ir)[:len(v)]
+    v = v + 0.05 * wet
+    v = v / (np.sqrt(np.mean(v ** 2)) + 1e-9) * 0.16
+    return v, times, len(v) / sr_out
+
+
 # ---------- timing ----------
-def auto_duration(quote):
-    n = len(quote.split())
-    d = 0.8 + n / 3.8 + 3.3 + SLIDE
-    return min(16.0, max(12.0, round(d * 2) / 2))
+def timeline(D, voice_end):
+    credits = voice_end + 0.25
+    return dict(D=D, credits=credits, cover=min(credits + 1.1, D - 0.7),
+                share=credits + 0.5, back_in=D - 0.6)
 
 
-def timeline(D):
-    main_end = D - SLIDE
-    credits = main_end - 3.0
-    return dict(D=D, rs=0.5, re=credits - 0.3, credits=credits, cover=credits + 1.5,
-                quote_out=main_end - 0.3, cta_in=main_end, cta_out=D - 1.0, back_in=D - 0.75)
+def fallback_times(quote):
+    """Word times when there is no voice: a calm reading pace of ~2.6 words/s."""
+    t, out = 0.0, []
+    for wt in _word_weights(quote.split()):
+        out.append(t)
+        t += wt * 0.075
+    return out, t + 0.3
 
 
-def build_schedule(all_words, style, T):
-    """Start time, fade, resting alpha and rise for each word. Line 1 is the hook."""
-    RS, RE = T["rs"], T["re"]
-    for w in all_words:
-        w["hook"] = w["line"] == 0
+def build_schedule(all_words, style, times):
+    """Start time, fade, resting alpha and rise for each word, synced to the voice.
+    The hook is bright from frame 0."""
+    for w, ts in zip(all_words, times):
+        w["spoken"] = LEAD + ts
+    first_sent = sum(1 for w in all_words if w["sent"] == 0)
+    for w in all_words:  # hook = the whole first sentence if it is short, else line 1
+        w["hook"] = (w["sent"] == 0) if first_sent <= 10 else (w["line"] == 0)
         if w["hook"]:
             w.update(start=-1.0, fade=0.5, base=0.0, rise=0)
     words = [w for w in all_words if not w["hook"]]
-    n = len(words)
     if not words:
         return
     if style == "lines":
-        first = RS + 0.3
-        nl = words[-1]["line"] + 1
-        step = (RE - 1.1 - first) / max(1, nl - 2)
+        first = {}
         for w in words:
-            w.update(start=first + (w["line"] - 1) * step, fade=1.1, base=0.0, rise=24)
+            first.setdefault(w["line"], w["spoken"])
+        for w in words:
+            w.update(start=first[w["line"]] - 0.15, fade=0.7, base=0.0, rise=22)
     elif style == "phrases":
-        chunks, cid, pause = [], 0, []
+        start = None
+        prev_end = True
         for w in words:
-            chunks.append(cid)
-            if w["text"][-1] in ",.;:?!—–":
-                pause.append(1.6 if w["text"][-1] in ".?!" else 1.0)
-                cid += 1
-        if chunks[-1] == cid:
-            pause.append(1.0)
-            cid += 1
-        weights = [0.0] + pause[:-1]
-        span, total = (RE - 1.4) - (RS + 0.1), sum(weights) or 1.0
-        starts, acc = [], 0.0
-        for wt in weights:
-            acc += wt
-            starts.append(RS + 0.1 + span * acc / total)
-        for i, w in enumerate(words):
-            first = chunks.index(chunks[i])
-            w.update(start=starts[chunks[i]] + (i - first) * 0.07, fade=0.9, base=0.0, rise=14)
+            if prev_end:
+                start = w["spoken"]
+            w.update(start=start - 0.12, fade=0.6, base=0.0, rise=14)
+            prev_end = w["text"][-1] in ",.;:?!—–"
     elif style == "glow":
-        step = (RE - 0.5 - (RS + 0.5)) / max(1, n - 1)
-        for i, w in enumerate(words):
-            w.update(start=RS + 0.5 + i * step, fade=0.5, base=0.22, rise=0)
+        for w in words:
+            w.update(start=w["spoken"] - 0.05, fade=0.35, base=0.24, rise=0)
     else:  # words
-        step = (RE - RS - WORD_FADE) / max(1, n - 1)
-        for i, w in enumerate(words):
-            w.update(start=RS + i * step, fade=WORD_FADE, base=0.0, rise=18)
+        for w in words:
+            w.update(start=w["spoken"] - 0.08, fade=0.4, base=0.0, rise=16)
 
 
 # ---------- frame ----------
@@ -554,25 +625,25 @@ def render_frame(t, S):
         frame.alpha_composite(with_alpha(spr, tw * life),
                               (int(x - spr.width / 2), int(y - spr.height / 2)))
 
-    out_k = 1 - ease((t - T["quote_out"]) / 0.6)  # quote leaves for the share slide
-    ret_k = ease((t - T["back_in"]) / 0.7)  # opening frame comes back for the loop
-    frame.alpha_composite(with_alpha(S["mark"], max(out_k, ret_k)))
+    back = ease((t - T["back_in"]) / 0.55)  # last moment: ease back to the opening frame
+    frame.alpha_composite(S["mark"])
     for w in S["words"]:
         if w["hook"]:
-            a = max(out_k, ret_k)
+            a = 1.0
         else:
-            a = max(ease((t - w["start"]) / w["fade"]), w["base"]) * out_k + w["base"] * ret_k
+            on = max(ease((t - w["start"]) / w["fade"]), w["base"])
+            a = on * (1 - back) + w["base"] * back
         if a <= 0:
             continue
         rise = int((1 - min(1, a)) * w["rise"])
         frame.alpha_composite(with_alpha(w["tile"], min(1, a)), (w["x"], w["y"] + rise))
 
-    ca = ease((t - T["credits"]) / 1.2) * out_k
+    ca = ease((t - T["credits"]) / 0.7) * (1 - back)
     if ca > 0:
         frame.alpha_composite(with_alpha(S["cred"], ca))
-    sa = ease((t - T["cta_in"]) / 0.6) * (1 - ease((t - T["cta_out"]) / 0.6))
+    sa = ease((t - T["share"]) / 0.6) * (1 - back)
     if sa > 0:
-        frame.alpha_composite(with_alpha(S["cta"], sa), (0, int((1 - sa) * 16)))
+        frame.alpha_composite(with_alpha(S["cta"], sa), (0, int((1 - sa) * 12)))
     frame.alpha_composite(S["wm"])
     return frame.convert("RGB")
 
@@ -668,26 +739,50 @@ TRACKS = dict(theta_432=tr_theta_432, solfeggio_528=tr_solfeggio_528,
               crystal_pentatonic=tr_crystal_pentatonic, deep_delta=tr_deep_delta)
 
 
-def make_audio(path, music, T, rnd, sr=44100):
+def make_audio(path, music, T, rnd, voice=None, sr=44100):
+    """Music bed (ducked under the voice) + the voice starting at LEAD seconds."""
     D = T["D"]
     t = np.arange(int(sr * D)) / sr
     L, R, key = TRACKS[music](t, D, rnd, sr)
-    scale = 0.12 / (np.sqrt(np.mean(((L + R) / 2) ** 2)) + 1e-9)
+    level = 0.07 if voice is not None else 0.12
+    scale = level / (np.sqrt(np.mean(((L + R) / 2) ** 2)) + 1e-9)
     L, R = L * scale, R * scale
-    for t0 in (T["credits"], T["cta_in"]):  # soft chime when the credits and share slide appear
-        c = 0.07 * _chime(t, t0, key * 4)
-        L, R = L + c, R + c
-    env = np.clip(t / 0.3, 0, 1) * np.clip((D - t) / 0.4, 0, 1)
+    c = 0.06 * _chime(t, T["credits"], key * 4)  # soft chime as the credits appear
+    L, R = L + c, R + c
+    if voice is not None:
+        v = np.zeros_like(t)
+        i0 = int(LEAD * sr)
+        n = min(len(voice), len(t) - i0)
+        v[i0:i0 + n] = voice[:n]
+        win = int(0.05 * sr)
+        rms = np.sqrt(np.convolve(v ** 2, np.ones(win) / win, mode="same"))
+        duck = np.clip(rms / 0.05, 0, 1)
+        sm = int(0.35 * sr)
+        duck = np.convolve(duck, np.ones(sm) / sm, mode="same")
+        g = 1 - 0.6 * np.clip(duck, 0, 1)
+        L, R = L * g + v, R * g + v
+    env = np.clip(t / 0.15, 0, 1) * np.clip((D - t) / 0.3, 0, 1)
     L, R = L * env, R * env
     peak = max(np.max(np.abs(L)), np.max(np.abs(R)))
-    if peak > 0.7:
-        L, R = L * 0.7 / peak, R * 0.7 / peak
+    if peak > 0.9:
+        L, R = L * 0.9 / peak, R * 0.9 / peak
     stereo = np.stack([L, R], axis=1)
     with wave.open(path, "wb") as w:
         w.setnchannels(2)
         w.setsampwidth(2)
         w.setframerate(sr)
         w.writeframes((stereo * 32767).astype(np.int16).tobytes())
+
+
+def cached_voice(quote, voice, speed, tts_dir):
+    key = hashlib.sha256(f"{quote}|{voice}|{speed}".encode()).hexdigest()[:16]
+    npz = f"/tmp/reel_voice_{key}.npz"
+    if os.path.exists(npz):
+        z = np.load(npz)
+        return z["v"], list(z["times"]), float(z["dur"])
+    v, times, dur = synth_voice(quote, voice, speed, tts_dir)
+    np.savez(npz, v=v, times=np.array(times), dur=dur)
+    return v, times, dur
 
 
 # ---------- main ----------
@@ -699,7 +794,10 @@ def main():
     ap.add_argument("--mood", required=True, choices=sorted(MOODS))
     ap.add_argument("--share", required=True)
     ap.add_argument("--style", default="words", choices=STYLES)
-    ap.add_argument("--duration", type=float)
+    ap.add_argument("--voice", default="af_heart")
+    ap.add_argument("--speed", type=float, default=0.88)
+    ap.add_argument("--no-voice", action="store_true")
+    ap.add_argument("--tts-dir", default=TTS_DIR)
     ap.add_argument("--seed", type=int)
     ap.add_argument("--avoid", default="")
     ap.add_argument("--bg", choices=BACKGROUNDS)
@@ -715,11 +813,18 @@ def main():
     pal_i = rnd.randrange(len(mood["palettes"]))
     pal = np.array([hex2rgb(h) for h in mood["palettes"][pal_i]], np.float32)
     music = a.music or rnd.choice([m for m in mood["music"] if m not in avoid] or mood["music"])
-    D = min(16.0, max(12.0, a.duration)) if a.duration else auto_duration(a.quote)
-    T = timeline(D)
+    quote = a.quote.replace("'", "’")
+    if a.no_voice:
+        voice, (times, vdur) = None, fallback_times(quote)
+    else:
+        voice, times, vdur = cached_voice(quote, a.voice, a.speed, a.tts_dir)
+    D = min(12.0, max(6.0, math.ceil((LEAD + vdur + TAIL) * FPS) / FPS))
+    T = timeline(D, LEAD + vdur)
 
     words, cred, mark, wm, cta, box = layout_text(a.quote, a.sources.split("|"), a.share)
-    build_schedule(words, a.style, T)
+    if len(times) != len(words):
+        sys.exit(f"word count mismatch: {len(times)} spoken vs {len(words)} on screen")
+    build_schedule(words, a.style, times)
     bgf = BG_FUNCS[bg](pal, random.Random(seed + 1), D)
     mask, vig = make_scrim(box)
     scrim, contrast = tune_scrim(bgf, pal, mask, vig, D)
@@ -729,10 +834,12 @@ def main():
     nframes = int(round(D * FPS))
     info = dict(duration=D, frames=nframes, cover_ms=int(T["cover"] * 1000), mood=a.mood,
                 style=a.style, background=bg, palette=mood["palettes"][pal_i], music=music,
+                voice=None if voice is None else a.voice, voice_sec=round(vdur, 2),
                 scrim=round(scrim, 2), contrast=round(contrast, 2), seed=seed)
 
     if a.frames:
-        named = dict(hook=0.0, cover=T["cover"], cta=T["cta_in"] + 1.2)
+        mid = LEAD + vdur * 0.55
+        named = dict(hook=0.0, mid=mid, cover=T["cover"], end=D - 1.0 / FPS)
         for tok in a.frames.split(","):
             tok = tok.strip()
             ts = named[tok] if tok in named else float(tok)
@@ -750,9 +857,11 @@ def main():
     p.stdin.close()
     if p.wait() != 0:
         sys.exit("video encode failed")
-    make_audio(tmp_a, music, T, random.Random(seed + 2))
+    make_audio(tmp_a, music, T, random.Random(seed + 2), voice)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp_v, "-i", tmp_a,
-                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                    "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "44100",
+                    "-c:a", "aac", "-b:a", "192k",
                     "-shortest", "-movflags", "+faststart", tmp_out], check=True)
     os.replace(tmp_out, a.out)
     os.remove(tmp_v)
