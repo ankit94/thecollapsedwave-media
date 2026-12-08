@@ -55,6 +55,9 @@ import wave
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scenes  # noqa: E402
+
 W, H, FPS = 1080, 1920, 30
 LW, LH = 270, 480  # backgrounds are computed at this size, then upscaled x4
 ASPECT = LH / LW
@@ -362,7 +365,7 @@ def spaced(d, cx, y, text, f, fill, tr=5):
         x += w + tr
 
 
-def layout_text(quote, sources, share):
+def layout_text(quote, sources, share, scene=False):
     """Word tiles for the quote, plus credits, quote mark, watermark and share-line layers."""
     quote = quote.replace("'", "’")
     share = share.replace("'", "’")
@@ -384,6 +387,8 @@ def layout_text(quote, sources, share):
         sid = [0] * len(lines)
     block_h = lh * len(lines)
     top = (H - block_h) / 2 - 150
+    if scene:  # keep the middle/lower frame free for the illustration
+        top = max(300, 300 + (700 - block_h) / 2)
     space = tmp.textlength(" ", font=qf)
     words = []
     for i, line in enumerate(lines):
@@ -438,7 +443,8 @@ def layout_text(quote, sources, share):
     cta_bottom = stop + 44 + slh * len(slines) + 20
 
     box = (top - 170, cta_bottom)  # area the scrim covers
-    return words, shadowed(cred), shadowed(mark), shadowed(wm, alpha=0.6), shadowed(cta), box
+    qbox = (top - 170, top + block_h + 20)
+    return words, shadowed(cred), shadowed(mark), shadowed(wm, alpha=0.6), shadowed(cta), box, qbox
 
 
 def with_alpha(layer, a):
@@ -503,21 +509,89 @@ def _deepen(v, sr, pitch):
     return out if len(out) else v
 
 
+def _voice_style(k, voice):
+    """'am_michael', 'am_michael+am_onyx' (equal blend) or 'am_michael:0.7+am_onyx:0.3'."""
+    parts = []
+    for p in voice.split("+"):
+        name, _, wt = p.strip().partition(":")
+        parts.append((name, float(wt) if wt else 1.0))
+    if len(parts) == 1:
+        return parts[0][0], parts[0][0]
+    tot = sum(w for _, w in parts)
+    return sum(k.get_voice_style(n) * (w / tot) for n, w in parts), parts[0][0]
+
+
+def _breath(sr, dur, rng):
+    """A soft, natural in-breath: band-limited noise with a slow swell (about -30 dB)."""
+    from scipy.signal import butter, sosfilt
+    n = int(dur * sr)
+    x = rng.normal(0, 1, n)
+    x = sosfilt(butter(2, [450, 2600], btype="band", fs=sr, output="sos"), x)
+    t = np.linspace(0, 1, n)
+    env = np.sin(np.pi * np.clip(t / 0.75, 0, 1) / 2) ** 2 * np.clip((1 - t) / 0.25, 0, 1)
+    return (x / (np.std(x) + 1e-9) * env * 0.03).astype(np.float32)
+
+
+def _polish(v, sr):
+    """Studio-style chain for a warm, close, natural read: rumble cut, a little low warmth,
+    softer harsh 3 kHz, gentle compression, a touch of small-room air."""
+    from scipy.signal import butter, sosfilt, lfilter
+    v = sosfilt(butter(2, 70, btype="high", fs=sr, output="sos"), v)
+
+    def biquad(kind, f0, gain_db, q=0.8):
+        A = 10 ** (gain_db / 40)
+        w = 2 * np.pi * f0 / sr
+        al = np.sin(w) / (2 * q)
+        c = np.cos(w)
+        if kind == "peak":
+            b_ = [1 + al * A, -2 * c, 1 - al * A]
+            a_ = [1 + al / A, -2 * c, 1 - al / A]
+        else:  # low shelf
+            sA = 2 * np.sqrt(A) * al
+            b_ = [A * ((A + 1) - (A - 1) * c + sA), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - sA)]
+            a_ = [(A + 1) + (A - 1) * c + sA, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - sA]
+        return np.array(b_) / a_[0], np.array(a_) / a_[0]
+    for kind, f0, g, q in (("shelf", 180, 2.5, 0.7), ("peak", 3200, -2.5, 1.0), ("peak", 6500, -1.5, 1.2)):
+        bb, aa = biquad(kind, f0, g, q)
+        v = lfilter(bb, aa, v)
+    # gentle compression (2.5:1 above -24 dBFS-ish), 10 ms attack / 120 ms release
+    env = np.abs(v)
+    att, rel = np.exp(-1 / (0.01 * sr)), np.exp(-1 / (0.12 * sr))
+    e = np.zeros_like(env)
+    prev = 0.0
+    for i in range(0, len(env), 64):          # block-wise follower (fast enough in numpy)
+        blk = env[i:i + 64].max()
+        prev = att * prev + (1 - att) * blk if blk > prev else rel * prev + (1 - rel) * blk
+        e[i:i + 64] = prev
+    thr = 0.06
+    g = np.where(e > thr, (e / thr) ** (1 / 2.5 - 1), 1.0)
+    v = v * g
+    # small warm room: decaying, low-passed noise impulse response, mixed low
+    rng = np.random.default_rng(7)
+    n = int(0.35 * sr)
+    ir = rng.normal(0, 1, n) * np.exp(-np.arange(n) / (0.07 * sr))
+    ir = sosfilt(butter(2, 4000, btype="low", fs=sr, output="sos"), ir)
+    ir[: int(0.012 * sr)] = 0
+    ir /= np.sqrt(np.sum(ir ** 2))
+    wet = np.convolve(v, ir)[: len(v)]
+    return (v + 0.06 * wet).astype(np.float32)
+
+
 def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, sr_out=44100):
-    """Speak the quote slowly, sentence by sentence, with a pause at each comma and a longer
-    breath between sentences. Returns (mono float32 at sr_out, word start times relative to
-    the voice start, total voice length in s). voice may blend styles: "am_michael+am_onyx"."""
+    """Speak the quote slowly, sentence by sentence (each sentence in one take so the melody of
+    the line stays natural), with a soft breath and a slightly varied pause between sentences.
+    Returns (mono float32 at sr_out, word start times relative to the voice start, length in s).
+    voice may blend styles: "am_michael+am_onyx" or "am_michael:0.7+am_onyx:0.3"."""
     from kokoro_onnx import Kokoro
+    from scipy.signal import resample_poly
     k = Kokoro(f"{tts_dir}/kokoro-v1.0.onnx", f"{tts_dir}/voices-v1.0.bin")
-    names = [x.strip() for x in voice.split("+") if x.strip()]
-    style = names[0] if len(names) == 1 else np.mean([k.get_voice_style(n) for n in names], axis=0)
-    lang = "en-gb" if names[0].startswith("b") else "en-us"
+    style, first = _voice_style(k, voice)
+    lang = "en-gb" if first.startswith("b") else "en-us"
     sents = _sentences(quote.replace("’", "'"))
-    parts, times, t = [], [], 0.0
-    gap = 0.9                           # a slow breath between sentences
+    rng = np.random.default_rng(int(hashlib.sha256(quote.encode()).hexdigest()[:8], 16))
+    parts, times, t, sr = [], [], 0.0, 24000
     for i, sent in enumerate(sents):
-        audio, sr = k.create(" ".join(sent), voice=style, speed=speed, lang=lang,
-                             clause_pause=0.45)
+        audio, sr = k.create(" ".join(sent), voice=style, speed=speed, lang=lang)
         audio = _trim(np.asarray(audio, np.float32), sr)
         dur = len(audio) / sr
         wts = _word_weights(sent)
@@ -529,21 +603,18 @@ def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, sr_out=44100):
         parts.append(audio)
         t += dur
         if i < len(sents) - 1:
-            parts.append(np.zeros(int(gap * sr), np.float32))
+            gap = float(rng.uniform(0.8, 1.0))       # an unhurried, human pause
+            g = np.zeros(int(gap * sr), np.float32)
+            br = _breath(sr, 0.42, rng)
+            s0 = len(g) - len(br) - int(0.08 * sr)
+            g[s0:s0 + len(br)] += br
+            parts.append(g)
             t += gap
     v = np.concatenate(parts)
-    # resample 24k -> 44.1k (linear is fine for speech at this rate)
-    n_out = int(len(v) * sr_out / sr)
-    v = np.interp(np.arange(n_out) * sr / sr_out, np.arange(len(v)), v).astype(np.float32)
+    v = resample_poly(v, 147, 80).astype(np.float32) if sr == 24000 else \
+        np.interp(np.arange(int(len(v) * sr_out / sr)) * sr / sr_out, np.arange(len(v)), v).astype(np.float32)
     v = _deepen(v, sr_out, pitch)
-    # gentle high-pass (remove rumble) and a touch of room so it sounds close, not dry
-    v = v - np.convolve(v, np.ones(48) / 48, mode="same")
-    ir_n = int(0.5 * sr_out)
-    rng = np.random.default_rng(7)
-    ir = rng.normal(0, 1, ir_n) * np.exp(-np.arange(ir_n) / (0.12 * sr_out))
-    ir /= np.sqrt(np.sum(ir ** 2))
-    wet = np.convolve(v, ir)[:len(v)]
-    v = v + 0.05 * wet
+    v = _polish(v, sr_out)
     v = v / (np.sqrt(np.mean(v ** 2)) + 1e-9) * 0.16
     return v, times, len(v) / sr_out
 
@@ -642,9 +713,28 @@ def background_frame(t, S):
     return Image.fromarray(np.clip(big + S["grain"], 0, 255).astype(np.uint8)).convert("RGBA")
 
 
+def scene_frame(t, S, back, ca):
+    """Illustrated background: active scene (crossfade at the cut, and back to scene 1 for the
+    loop), quote scrim, a darker band + slight dim as the credits come in, vignette, grain."""
+    sc = S["scenes"]
+    arr = sc[0].frame(t)
+    if len(sc) > 1:
+        k = ease((t - S["cut"]) / 0.35) * (1 - back)
+        if k > 0:
+            arr = arr * (1 - k) + sc[1].frame(t) * k
+    m = np.maximum(S["qmask"] * S["scrim"], S["cmask"] * (S["cscrim"] * ca))[..., None]
+    arr = arr * (1 - m) + S["dark"] * (0.5 * m)
+    arr = arr * (1 - 0.18 * ca) * S["vig_full"][..., None]
+    return Image.fromarray(np.clip(arr + S["grain"], 0, 255).astype(np.uint8)).convert("RGBA")
+
+
 def render_frame(t, S):
     T, D = S["T"], S["T"]["D"]
-    frame = background_frame(t, S)
+    back = ease((t - T["back_in"]) / 0.55)
+    if S.get("scenes"):
+        frame = scene_frame(t, S, back, ease((t - T["credits"]) / 0.9) * (1 - back))
+    else:
+        frame = background_frame(t, S)
 
     for p in S["parts"]:
         phase = (t / D * p["cycles"] + p["off"]) % 1.0
@@ -656,7 +746,6 @@ def render_frame(t, S):
         frame.alpha_composite(with_alpha(spr, tw * life),
                               (int(x - spr.width / 2), int(y - spr.height / 2)))
 
-    back = ease((t - T["back_in"]) / 0.55)  # last moment: ease back to the opening frame
     frame.alpha_composite(S["mark"])
     for w in S["words"]:
         if w["hook"]:
@@ -806,7 +895,7 @@ def make_audio(path, music, T, rnd, voice=None, sr=44100):
 
 
 def cached_voice(quote, voice, speed, tts_dir, pitch):
-    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|v3".encode()).hexdigest()[:16]
+    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|v4".encode()).hexdigest()[:16]
     npz = f"/tmp/reel_voice_{key}.npz"
     if os.path.exists(npz):
         z = np.load(npz)
@@ -827,13 +916,14 @@ def main():
     ap.add_argument("--style", default="words", choices=STYLES)
     ap.add_argument("--voice", default="am_michael+am_onyx")
     ap.add_argument("--speed", type=float, default=0.8)
-    ap.add_argument("--pitch", type=float, default=0.94)
+    ap.add_argument("--pitch", type=float, default=1.0)
     ap.add_argument("--no-voice", action="store_true")
     ap.add_argument("--tts-dir", default=TTS_DIR)
     ap.add_argument("--seed", type=int)
     ap.add_argument("--avoid", default="")
     ap.add_argument("--bg", choices=BACKGROUNDS)
     ap.add_argument("--music", choices=sorted(TRACKS))
+    ap.add_argument("--scene", help="illustration spec: JSON text or a .json file (see scenes.py)")
     ap.add_argument("--frames")
     a = ap.parse_args()
 
@@ -853,16 +943,44 @@ def main():
     D = min(15.0, max(6.0, math.ceil((LEAD + vdur + TAIL) * FPS) / FPS))
     T = timeline(D, LEAD + vdur)
 
-    words, cred, mark, wm, cta, box = layout_text(a.quote, a.sources.split("|"), a.share)
+    spec = None
+    if a.scene:
+        spec = json.load(open(a.scene)) if os.path.exists(a.scene) else json.loads(a.scene)
+        spec = spec.get("scenes", [spec])[:2] if isinstance(spec, dict) else spec[:2]
+    words, cred, mark, wm, cta, box, qbox = layout_text(a.quote, a.sources.split("|"), a.share,
+                                                       scene=spec is not None)
     if len(times) != len(words):
         sys.exit(f"word count mismatch: {len(times)} spoken vs {len(words)} on screen")
     build_schedule(words, a.style, times)
-    bgf = BG_FUNCS[bg](pal, random.Random(seed + 1), D)
-    mask, vig = make_scrim(box)
-    scrim, contrast = tune_scrim(bgf, pal, mask, vig, D)
     grain = np.random.default_rng(seed).normal(0, 2.2, (H, W, 1)).round().astype(np.int16)
-    S = dict(T=T, bgf=bgf, pal=pal, mask=mask, vig=vig, scrim=scrim, grain=grain,
-             parts=make_particles(pal, D), words=words, cred=cred, mark=mark, wm=wm, cta=cta)
+    if spec:
+        scs = [scenes.Scene(sp, W, H, D, seed=seed + 7 * k) for k, sp in enumerate(spec)]
+        bg = "scene:" + " + ".join(s.describe() for s in scs)
+        dark = scs[0].P["ground"] * 0.6
+        qmask, vig = make_scrim((qbox[0] + 60, qbox[1]))
+        cmask, _ = make_scrim((qbox[1] - 60, box[1]))
+        if len(scs) > 1:
+            n1 = sum(1 for w in words if w["sent"] == 0)
+            cut = (words[n1]["spoken"] if n1 < len(words) else D / 2) - 0.25
+        else:
+            cut = D
+
+        def low(t):
+            f = scs[0].frame(t) if t < cut or len(scs) == 1 else scs[1].frame(t)
+            return np.asarray(Image.fromarray(np.clip(f, 0, 255).astype(np.uint8)).resize((LW, LH), Image.BOX),
+                              np.float32)
+        scrim, contrast = tune_scrim(low, np.array([dark] * 5), qmask, np.ones_like(vig), D)
+        up = lambda a_: np.asarray(Image.fromarray((a_ * 255).astype(np.uint8)).resize((W, H), Image.BICUBIC),
+                                   np.float32) / 255
+        S = dict(T=T, scenes=scs, cut=cut, qmask=up(qmask), cmask=up(cmask), scrim=scrim,
+                 cscrim=max(scrim, 0.45), dark=dark, vig_full=up(vig), grain=grain, parts=[],
+                 words=words, cred=cred, mark=mark, wm=wm, cta=cta)
+    else:
+        bgf = BG_FUNCS[bg](pal, random.Random(seed + 1), D)
+        mask, vig = make_scrim(box)
+        scrim, contrast = tune_scrim(bgf, pal, mask, vig, D)
+        S = dict(T=T, bgf=bgf, pal=pal, mask=mask, vig=vig, scrim=scrim, grain=grain,
+                 parts=make_particles(pal, D), words=words, cred=cred, mark=mark, wm=wm, cta=cta)
     nframes = int(round(D * FPS))
     info = dict(duration=D, frames=nframes, cover_ms=int(T["cover"] * 1000), mood=a.mood,
                 style=a.style, background=bg, palette=mood["palettes"][pal_i], music=music,
