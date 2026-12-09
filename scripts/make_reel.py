@@ -12,14 +12,17 @@ Voiceover: the quote is read aloud by Kokoro, a natural neural voice that runs l
 (no account, no cost). Model files are looked for in --tts-dir (default /home/claude/tts):
   kokoro-v1.0.onnx and voices-v1.0.bin from
   https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0
-The reading is slow and unhurried (--speed 0.8, about 2 words/s): a pause at every comma
-and a breath between sentences. --pitch 0.94 lowers the voice about one semitone for more
-depth (needs ffmpeg's rubberband filter; skipped if missing). The music is ducked under the
-voice and the mix is loudness-normalised to about -14 LUFS for social apps.
-Default voice: am_michael+am_onyx (a blend: calm and deep male). Others: am_michael,
-am_onyx (deeper), bm_george and bm_lewis (deep British), af_heart (warm female). Blend
-any two with a plus sign, e.g.
---voice bm_george+bm_lewis.
+The whole quote is read in ONE continuous take (no sentence-by-sentence joins, no added
+breath sounds), slow and soothing, and the flow follows the MOOD (VOICE_FLOW): calm and
+tender reads are slower with longer pauses, bold and playful ones keep moving. Speed comes
+from the mood (0.76-0.8); --speed may lower it but never above 0.8. --pitch 0.94 lowers the
+voice about one semitone (needs ffmpeg's rubberband filter; skipped if missing). The music
+dips gently once under the voice and stays down through its pauses; the mix is normalised
+with one fixed gain (two-pass linear loudnorm) to about -14 LUFS.
+--voice auto (default) tosses up the voice by mood: female af_heart+af_bella (warm, soft)
+or male am_michael+am_onyx (calm, deep); tender/calm/hopeful/playful lean female,
+grounding/bold lean male. Or name one: am_michael, am_onyx, bm_george, bm_lewis, af_heart,
+af_bella, af_nicole ..., or blend two with a plus sign, e.g. --voice bm_george+bm_lewis.
 
 Look: fonts, gold quote mark and watermark are the brand and stay fixed. The MOOD picks a
 palette and fitting tracks; background, palette and track are picked at random (seeded by
@@ -113,6 +116,19 @@ MOODS = {
 BACKGROUNDS = ("plasma", "aurora", "ripples", "orbs", "nebula", "sunburst", "hills", "mesh")
 STYLES = ("words", "lines", "phrases", "glow")
 VOICES = ("am_michael", "am_onyx", "bm_george", "bm_lewis", "am_michael+am_onyx", "af_heart")
+MALE_VOICE, FEMALE_VOICE = "am_michael+am_onyx", "af_heart+af_bella"
+# How the read flows for each mood: chance of the female voice, speaking speed (never above
+# 0.8), and the silence wanted after a full stop / after a comma (s). Calm, tender moods
+# breathe longer; bold and playful ones keep moving.
+VOICE_FLOW = {
+    "calm":       dict(female=0.6,  speed=0.76, stop=0.80, comma=0.32),
+    "tender":     dict(female=0.7,  speed=0.76, stop=0.75, comma=0.30),
+    "reflective": dict(female=0.45, speed=0.78, stop=0.70, comma=0.28),
+    "grounding":  dict(female=0.4,  speed=0.78, stop=0.65, comma=0.26),
+    "hopeful":    dict(female=0.6,  speed=0.80, stop=0.55, comma=0.22),
+    "playful":    dict(female=0.6,  speed=0.80, stop=0.45, comma=0.18),
+    "bold":       dict(female=0.3,  speed=0.80, stop=0.45, comma=0.18),
+}
 
 # low-res sampling grid: U across (0..1), V down (0..ASPECT), both in widths
 _U, _V = np.meshgrid((np.arange(LW) + 0.5) / LW, (np.arange(LH) + 0.5) / LW)
@@ -521,15 +537,32 @@ def _voice_style(k, voice):
     return sum(k.get_voice_style(n) * (w / tot) for n, w in parts), parts[0][0]
 
 
-def _breath(sr, dur, rng):
-    """A soft, natural in-breath: band-limited noise with a slow swell (about -30 dB)."""
-    from scipy.signal import butter, sosfilt
-    n = int(dur * sr)
-    x = rng.normal(0, 1, n)
-    x = sosfilt(butter(2, [450, 2600], btype="band", fs=sr, output="sos"), x)
-    t = np.linspace(0, 1, n)
-    env = np.sin(np.pi * np.clip(t / 0.75, 0, 1) / 2) ** 2 * np.clip((1 - t) / 0.25, 0, 1)
-    return (x / (np.std(x) + 1e-9) * env * 0.03).astype(np.float32)
+def pick_voice(voice, mood, quote):
+    """'auto' tosses up a female or male voice, weighted by the mood (seeded by the quote)."""
+    if voice != "auto":
+        return voice
+    r = int(hashlib.sha256(f"voice|{quote}".encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+    return FEMALE_VOICE if r < VOICE_FLOW[mood]["female"] else MALE_VOICE
+
+
+def _quiet_runs(x, sr, frame=0.01, min_len=0.07):
+    """(start, end) seconds of the pauses the model left inside one continuous take."""
+    n = int(frame * sr)
+    m = len(x) // n
+    rms = np.sqrt(np.mean(x[: m * n].reshape(m, n) ** 2, axis=1))
+    q = rms < max(0.004, 0.06 * np.percentile(rms, 90))
+    runs, i = [], 0
+    while i < m:
+        if q[i]:
+            j = i
+            while j < m and q[j]:
+                j += 1
+            if (j - i) * frame >= min_len and i > 0 and j < m:
+                runs.append((i * frame, j * frame))
+            i = j
+        else:
+            i += 1
+    return runs
 
 
 def _polish(v, sr):
@@ -551,7 +584,7 @@ def _polish(v, sr):
             b_ = [A * ((A + 1) - (A - 1) * c + sA), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - sA)]
             a_ = [(A + 1) + (A - 1) * c + sA, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - sA]
         return np.array(b_) / a_[0], np.array(a_) / a_[0]
-    for kind, f0, g, q in (("shelf", 180, 2.5, 0.7), ("peak", 3200, -2.5, 1.0), ("peak", 6500, -1.5, 1.2)):
+    for kind, f0, g, q in (("shelf", 200, 3.0, 0.7), ("peak", 3200, -3.5, 1.0), ("peak", 6800, -3.0, 1.2)):
         bb, aa = biquad(kind, f0, g, q)
         v = lfilter(bb, aa, v)
     # gentle compression (2.5:1 above -24 dBFS-ish), 10 ms attack / 120 ms release
@@ -568,18 +601,21 @@ def _polish(v, sr):
     v = v * g
     # small warm room: decaying, low-passed noise impulse response, mixed low
     rng = np.random.default_rng(7)
-    n = int(0.35 * sr)
-    ir = rng.normal(0, 1, n) * np.exp(-np.arange(n) / (0.07 * sr))
-    ir = sosfilt(butter(2, 4000, btype="low", fs=sr, output="sos"), ir)
-    ir[: int(0.012 * sr)] = 0
+    n = int(0.5 * sr)
+    ir = rng.normal(0, 1, n) * np.exp(-np.arange(n) / (0.1 * sr))
+    ir = sosfilt(butter(2, 3500, btype="low", fs=sr, output="sos"), ir)
+    ir[: int(0.015 * sr)] = 0
     ir /= np.sqrt(np.sum(ir ** 2))
     wet = np.convolve(v, ir)[: len(v)]
-    return (v + 0.06 * wet).astype(np.float32)
+    return (v + 0.08 * wet).astype(np.float32)
 
 
-def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, sr_out=44100):
-    """Speak the quote slowly, sentence by sentence (each sentence in one take so the melody of
-    the line stays natural), with a soft breath and a slightly varied pause between sentences.
+def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, mood="calm", sr_out=44100):
+    """Speak the whole quote in ONE continuous take, so the melody runs across sentences the
+    way a person reads, then let the pauses the model chose breathe to the mood (longer for
+    calm/tender, shorter for bold/playful) by widening the silence it already left. No added
+    breath or other sounds. Word times come from those pauses (each comma/full stop is matched
+    to the nearest pause) and are spread inside each phrase by word length.
     Returns (mono float32 at sr_out, word start times relative to the voice start, length in s).
     voice may blend styles: "am_michael+am_onyx" or "am_michael:0.7+am_onyx:0.3"."""
     from kokoro_onnx import Kokoro
@@ -587,30 +623,58 @@ def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, sr_out=44100):
     k = Kokoro(f"{tts_dir}/kokoro-v1.0.onnx", f"{tts_dir}/voices-v1.0.bin")
     style, first = _voice_style(k, voice)
     lang = "en-gb" if first.startswith("b") else "en-us"
-    sents = _sentences(quote.replace("’", "'"))
-    rng = np.random.default_rng(int(hashlib.sha256(quote.encode()).hexdigest()[:8], 16))
-    parts, times, t, sr = [], [], 0.0, 24000
-    for i, sent in enumerate(sents):
-        audio, sr = k.create(" ".join(sent), voice=style, speed=speed, lang=lang)
-        audio = _trim(np.asarray(audio, np.float32), sr)
-        dur = len(audio) / sr
-        wts = _word_weights(sent)
-        tot = sum(wts)
-        acc = 0.0
-        for wt in wts:                   # spread the words over the sentence by weight
-            times.append(t + 0.04 + (dur - 0.1) * acc / tot)
-            acc += wt
-        parts.append(audio)
-        t += dur
-        if i < len(sents) - 1:
-            gap = float(rng.uniform(0.8, 1.0))       # an unhurried, human pause
-            g = np.zeros(int(gap * sr), np.float32)
-            br = _breath(sr, 0.42, rng)
-            s0 = len(g) - len(br) - int(0.08 * sr)
-            g[s0:s0 + len(br)] += br
-            parts.append(g)
-            t += gap
+    flow = VOICE_FLOW.get(mood, VOICE_FLOW["calm"])
+    speed = speed or flow["speed"]
+    words = quote.replace("’", "'").split()
+    audio, sr = k.create(" ".join(words), voice=style, speed=speed, lang=lang,
+                         sentence_pause=0.0, clause_pause=0.0)
+    a = _trim(np.asarray(audio, np.float32), sr)
+    dur = len(a) / sr
+    wts = _word_weights(words)
+    tot = sum(wts)
+    cum = np.cumsum([0.0] + wts)
+    # the pause after each punctuated word (not the last): match it to a real pause in the take
+    marks = [i for i, w in enumerate(words[:-1]) if w.rstrip("'\")")[-1:] in ",;:—–.?!"]
+    runs, used, gaps = _quiet_runs(a, sr), -1, {}
+    for i in marks:
+        exp = dur * cum[i + 1] / tot
+        best = None
+        for j, (s, e) in enumerate(runs):
+            if j > used and abs((s + e) / 2 - exp) < 0.9 and (best is None or
+                    abs((s + e) / 2 - exp) < abs(sum(runs[best]) / 2 - exp)):
+                best = j
+        if best is not None:
+            used, gaps[i] = best, runs[best]
+    # widen each matched pause to the mood's length (silence is spliced into its middle)
+    parts, cut, shift, moved = [], 0, 0.0, {}
+    for i in marks:
+        if i not in gaps:
+            continue
+        s, e = gaps[i]
+        want = flow["stop"] if words[i].rstrip("'\")")[-1:] in ".?!" else flow["comma"]
+        extra = want - (e - s)
+        moved[i] = (s + shift, e + shift + max(0.0, extra))
+        if extra > 0.02:
+            mid = int((s + e) / 2 * sr)
+            parts += [a[cut:mid], np.zeros(int(extra * sr), np.float32)]
+            cut, shift = mid, shift + extra
+    parts.append(a[cut:])
     v = np.concatenate(parts)
+    dur = len(v) / sr
+    # phrases = spoken spans between matched pauses; spread their words by weight
+    bounds, start, times = [], 0, []
+    for i in sorted(moved):                       # (first word, last word, pause start, pause end)
+        bounds.append((start, i, *moved[i]))
+        start = i + 1
+    bounds.append((start, len(words) - 1, dur, dur))
+    t0 = 0.0
+    for b0, b1, s, e in bounds:
+        span, w = wts[b0:b1 + 1], sum(wts[b0:b1 + 1])
+        acc = 0.0
+        for wt in span:
+            times.append(t0 + 0.03 + (s - t0 - 0.08) * acc / w)
+            acc += wt
+        t0 = e
     v = resample_poly(v, 147, 80).astype(np.float32) if sr == 24000 else \
         np.interp(np.arange(int(len(v) * sr_out / sr)) * sr / sr_out, np.arange(len(v)), v).astype(np.float32)
     v = _deepen(v, sr_out, pitch)
@@ -874,12 +938,17 @@ def make_audio(path, music, T, rnd, voice=None, sr=44100):
         i0 = int(LEAD * sr)
         n = min(len(voice), len(t) - i0)
         v[i0:i0 + n] = voice[:n]
-        win = int(0.05 * sr)
-        rms = np.sqrt(np.convolve(v ** 2, np.ones(win) / win, mode="same"))
-        duck = np.clip(rms / 0.05, 0, 1)
-        sm = int(0.35 * sr)
-        duck = np.convolve(duck, np.ones(sm) / sm, mode="same")
-        g = 1 - 0.6 * np.clip(duck, 0, 1)
+        # Gentle duck that holds through the pauses: the music dips once when the voice comes
+        # in and rises once after it ends, instead of swelling up in every pause (that swell
+        # was heard as a "swoosh").
+        on = np.zeros_like(t)
+        idx = np.where(np.abs(v) > 0.02)[0]
+        if len(idx):
+            on[idx[0]:idx[-1]] = 1.0
+        a_in, a_out = int(0.4 * sr), int(1.2 * sr)
+        ramp = np.convolve(on, np.ones(a_in) / a_in, mode="same")
+        ramp = np.maximum(ramp, np.convolve(on, np.ones(a_out) / a_out, mode="full")[:len(on)])
+        g = 1 - 0.4 * np.clip(ramp, 0, 1)
         L, R = L * g + v, R * g + v
     env = np.clip(t / 0.15, 0, 1) * np.clip((D - t) / 0.3, 0, 1)
     L, R = L * env, R * env
@@ -894,13 +963,13 @@ def make_audio(path, music, T, rnd, voice=None, sr=44100):
         w.writeframes((stereo * 32767).astype(np.int16).tobytes())
 
 
-def cached_voice(quote, voice, speed, tts_dir, pitch):
-    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|v4".encode()).hexdigest()[:16]
+def cached_voice(quote, voice, speed, tts_dir, pitch, mood):
+    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|{mood}|v5".encode()).hexdigest()[:16]
     npz = f"/tmp/reel_voice_{key}.npz"
     if os.path.exists(npz):
         z = np.load(npz)
         return z["v"], list(z["times"]), float(z["dur"])
-    v, times, dur = synth_voice(quote, voice, speed, tts_dir, pitch)
+    v, times, dur = synth_voice(quote, voice, speed, tts_dir, pitch, mood)
     np.savez(npz, v=v, times=np.array(times), dur=dur)
     return v, times, dur
 
@@ -914,8 +983,8 @@ def main():
     ap.add_argument("--mood", required=True, choices=sorted(MOODS))
     ap.add_argument("--share", required=True)
     ap.add_argument("--style", default="words", choices=STYLES)
-    ap.add_argument("--voice", default="am_michael+am_onyx")
-    ap.add_argument("--speed", type=float, default=0.8)
+    ap.add_argument("--voice", default="auto")
+    ap.add_argument("--speed", type=float, default=None)
     ap.add_argument("--pitch", type=float, default=1.0)
     ap.add_argument("--no-voice", action="store_true")
     ap.add_argument("--tts-dir", default=TTS_DIR)
@@ -939,7 +1008,10 @@ def main():
     if a.no_voice:
         voice, (times, vdur) = None, fallback_times(quote)
     else:
-        voice, times, vdur = cached_voice(quote, a.voice, a.speed, a.tts_dir, a.pitch)
+        if a.speed is not None and a.speed > 0.8:
+            sys.exit("--speed above 0.8 is not allowed (the read must stay slow)")
+        a.voice = pick_voice(a.voice, a.mood, quote)
+        voice, times, vdur = cached_voice(quote, a.voice, a.speed, a.tts_dir, a.pitch, a.mood)
     D = min(15.0, max(6.0, math.ceil((LEAD + vdur + TAIL) * FPS) / FPS))
     T = timeline(D, LEAD + vdur)
 
@@ -1008,9 +1080,18 @@ def main():
     if p.wait() != 0:
         sys.exit("video encode failed")
     make_audio(tmp_a, music, T, random.Random(seed + 2), voice)
+    # two-pass, linear loudness normalisation: one fixed gain for the whole clip, so quiet
+    # pauses are not pumped up (single-pass loudnorm rides the gain and makes the bed swell)
+    m = subprocess.run(["ffmpeg", "-hide_banner", "-i", tmp_a, "-af",
+                        "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"],
+                       capture_output=True, text=True).stderr
+    mj = json.loads(m[m.rfind("{"):m.rfind("}") + 1])
+    ln = (f"loudnorm=I=-14:TP=-1.5:LRA=11:measured_I={mj['input_i']}:measured_TP={mj['input_tp']}"
+          f":measured_LRA={mj['input_lra']}:measured_thresh={mj['input_thresh']}"
+          f":offset={mj['target_offset']}:linear=true")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp_v, "-i", tmp_a,
                     "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-                    "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "44100",
+                    "-af", ln, "-ar", "44100",
                     "-c:a", "aac", "-b:a", "192k",
                     "-shortest", "-movflags", "+faststart", tmp_out], check=True)
     os.replace(tmp_out, a.out)
