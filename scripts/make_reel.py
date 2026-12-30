@@ -610,6 +610,43 @@ def _polish(v, sr):
     return (v + 0.08 * wet).astype(np.float32)
 
 
+def _match_pauses(marks, words, runs, dur, wts):
+    """{word index: (start, end)}: which silence belongs to which comma or full stop.
+    All marks are matched together, in order, preferring long silences near the expected place.
+    The tiny closures inside words and between them ("let|go", "look|back", 0.07-0.1 s) are
+    never taken for a sentence break, so a two-word sentence is not torn apart."""
+    merged = []
+    for s, e in runs:                             # a click can split one pause in two
+        if merged and s - merged[-1][1] <= 0.05:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    stop = {i: words[i].rstrip("'\")")[-1:] in ".?!" for i in marks}
+    speech = max(0.1, dur - sum(e - s for s, e in merged if e - s >= 0.14))
+    tot, cum = sum(wts), np.cumsum([0.0] + list(wts))
+
+    def gain(i, j):
+        s, e = merged[j]
+        if e - s < 0.14:
+            return None
+        before = s - sum(y - x for x, y in merged[:j] if y - x >= 0.14)   # speech time so far
+        off = abs(before - speech * cum[i + 1] / tot)
+        return None if off > (1.0 if stop[i] else 0.6) else 1.0 + 2.0 * min(e - s, 0.5) - off
+    best = {(0, 0): (0.0, {})}                    # (marks done, pauses used) -> (score, matches)
+    for m in range(len(marks) + 1):
+        for j in range(len(merged) + 1):
+            if (m, j) not in best:
+                continue
+            sc, got = best[(m, j)]
+            nxt = [((m + 1, j), sc, got), ((m, j + 1), sc, got)]
+            if m < len(marks) and j < len(merged) and gain(marks[m], j) is not None:
+                nxt.append(((m + 1, j + 1), sc + gain(marks[m], j), {**got, marks[m]: merged[j]}))
+            for k, v, g in nxt:
+                if k[0] <= len(marks) and k[1] <= len(merged) and (k not in best or v > best[k][0]):
+                    best[k] = (v, g)
+    return best[(len(marks), len(merged))][1]
+
+
 def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, mood="calm", sr_out=44100):
     """Speak the whole quote in ONE continuous take, so the melody runs across sentences the
     way a person reads, then let the pauses the model chose breathe to the mood (longer for
@@ -631,20 +668,9 @@ def synth_voice(quote, voice, speed, tts_dir, pitch=1.0, mood="calm", sr_out=441
     a = _trim(np.asarray(audio, np.float32), sr)
     dur = len(a) / sr
     wts = _word_weights(words)
-    tot = sum(wts)
-    cum = np.cumsum([0.0] + wts)
     # the pause after each punctuated word (not the last): match it to a real pause in the take
     marks = [i for i, w in enumerate(words[:-1]) if w.rstrip("'\")")[-1:] in ",;:—–.?!"]
-    runs, used, gaps = _quiet_runs(a, sr), -1, {}
-    for i in marks:
-        exp = dur * cum[i + 1] / tot
-        best = None
-        for j, (s, e) in enumerate(runs):
-            if j > used and abs((s + e) / 2 - exp) < 0.9 and (best is None or
-                    abs((s + e) / 2 - exp) < abs(sum(runs[best]) / 2 - exp)):
-                best = j
-        if best is not None:
-            used, gaps[i] = best, runs[best]
+    gaps = _match_pauses(marks, words, _quiet_runs(a, sr), dur, wts)
     # widen each matched pause to the mood's length (silence is spliced into its middle)
     parts, cut, shift, moved = [], 0, 0.0, {}
     for i in marks:
@@ -964,7 +990,7 @@ def make_audio(path, music, T, rnd, voice=None, sr=44100):
 
 
 def cached_voice(quote, voice, speed, tts_dir, pitch, mood):
-    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|{mood}|v5".encode()).hexdigest()[:16]
+    key = hashlib.sha256(f"{quote}|{voice}|{speed}|{pitch}|{mood}|v6".encode()).hexdigest()[:16]
     npz = f"/tmp/reel_voice_{key}.npz"
     if os.path.exists(npz):
         z = np.load(npz)
